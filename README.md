@@ -1,218 +1,176 @@
 # Customer Churn Prediction System
 
-A full-stack, production-shaped app that predicts telecom customer churn and
-explains *why* a customer is at risk — combining a data science pipeline
-(XGBoost + SHAP) with a proper engineering stack (FastAPI, Streamlit,
-PostgreSQL/SQLite, Docker, CI).
+Predicts whether a telecom customer will leave, shows the risk level, and explains the top 5 reasons in plain language. It includes a trained XGBoost model, a REST API, and a Streamlit page with CSV scoring.
 
-## Business problem
+## Results
 
-Telecom providers lose recurring revenue every time a customer churns, and
-acquiring a replacement customer costs far more than retaining an existing
-one. Retention teams need two things to act early: **a risk score per
-customer**, and **the specific reasons driving that score**, so an offer or
-intervention can be targeted at the actual cause (e.g. a month-to-month
-contract, no tech support, a high monthly bill) rather than a blanket
-discount. This system serves both as a live API and a self-serve UI so a
-retention analyst can score a customer and immediately see the top drivers
-behind the prediction.
+Measured once on a test set of 1,409 customers that was not used for training, tuning, or choosing the cutoff. Full numbers are in [models/metrics.json](models/metrics.json).
+
+| Test metric | At the chosen cutoff (0.2477) | At the usual 0.5 cutoff |
+|---|---|---|
+| ROC-AUC | **0.842** | 0.842 |
+| Recall (churners caught) | **81.6%** | 53.2% |
+| Precision (flagged customers who really leave) | 49.5% | 64.2% |
+| F1 | 0.616 | 0.582 |
+| Accuracy | 73.0% | 79.7% |
+
+Confusion matrix at the chosen cutoff:
+
+| | Predicted to stay | Predicted to leave |
+|---|---|---|
+| **Stayed** | 724 | 311 |
+| **Left** | 69 | 305 |
+
+### The cutoff trade-off
+
+The cutoff is the highest value that still catches at least 80% of churners on the validation set. A lower cutoff catches more churners but flags more customers who would have stayed. At the chosen cutoff, about half of the flagged customers would have stayed. That suits a cheap retention offer; for an expensive one, use a higher cutoff.
+
+Accuracy falls at this cutoff, and that is expected: always predicting "stays" would score 73.5% while catching nobody.
+
+| Validation cutoff | Recall | Precision |
+|---|---|---|
+| 0.2 | 85.3% | 46.7% |
+| **0.2477 (chosen)** | **80.2%** | **49.8%** |
+| 0.3 | 76.2% | 52.6% |
+| 0.4 | 66.6% | 59.7% |
+| 0.5 | 52.9% | 67.6% |
+
+### Model comparison
+
+Mean ROC-AUC from 5-fold cross-validation on the training set:
+
+| Model | ROC-AUC | Standard deviation |
+|---|---|---|
+| XGBoost (tuned) | 0.849 | 0.013 |
+| Logistic Regression | 0.848 | 0.013 |
+| Random Forest | 0.843 | 0.011 |
+| XGBoost (default) | 0.821 | 0.008 |
+
+Tuned XGBoost and Logistic Regression are effectively tied. Logistic Regression would be a reasonable, simpler choice for this dataset.
 
 ## Architecture
 
 ```
-                    ┌────────────────────┐
-                    │   Streamlit UI      │
-                    │  (frontend/app.py)  │
-                    │  :8501               │
-                    └──────────┬──────────┘
-                               │ HTTP (API_URL)
-                               ▼
-                    ┌────────────────────┐        ┌──────────────────┐
-                    │   FastAPI backend   │───────▶│  SQLite/Postgres  │
-                    │   (api/main.py)     │        │  prediction_logs   │
-                    │   :8000              │◀───────│                    │
-                    └──────────┬──────────┘        └──────────────────┘
-                               │
-                    ┌──────────▼──────────┐
-                    │  ml/predict.py       │
-                    │  ml/preprocess.py    │──▶ ml/explain.py (SHAP)
-                    │  models/*.pkl         │
-                    │  (XGBoost, trained    │
-                    │   via ml/train.py)    │
-                    └───────────────────────┘
+data/telco_churn.csv
+        |
+   ml/train.py  ------->  models/churn_model.joblib, metrics.json
+        |                              |
+ ml/preprocess.py  <---- shared ----> ml/predict.py + ml/explain.py
+                                       |             |
+                              api/main.py       frontend/app.py
+                                       |             |
+                                 api/database.py (SQLite)
 ```
 
-- **frontend/** — Streamlit form that runs the model directly, or posts to the
-  API when `API_URL` is set (the setup drawn above), and renders the
-  probability, risk level, a SHAP driver bar chart, and prediction history.
-- **api/** — FastAPI service: request validation, inference, SHAP
-  explanation, and prediction logging.
-- **ml/** — the model itself: preprocessing shared by training *and*
-  inference, the training pipeline, and SHAP explainability.
-- **data/ / models/** — the dataset and the trained model artifacts (both
-  committed so the repo runs immediately without a training step).
+| Path | Purpose |
+|---|---|
+| `ml/preprocess.py` | Cleaning and features, shared by training and prediction |
+| `ml/train.py` | Model comparison, tuning, calibration, cutoff, evaluation |
+| `ml/predict.py` | Loads the model and scores customers |
+| `ml/explain.py` | Top 5 reasons from SHAP |
+| `ml/schema.py` | Input rules shared by the API, form, and CSV upload |
+| `ml/batch.py` | CSV validation and scoring |
+| `api/` | FastAPI service and prediction history |
+| `frontend/app.py` | Streamlit page; loads the model directly and does not need the API |
+| `tests/` | pytest suite |
 
-## Data science approach and results
+### How training works
 
-**Dataset**: the real [IBM Telco Customer Churn dataset](https://raw.githubusercontent.com/IBM/telco-customer-churn-on-icp4d/master/data/Telco-Customer-Churn.csv)
-(downloaded from a public GitHub mirror at build time — 7,043 customers, 21
-columns, ~26.5% churn rate). No synthetic fallback was needed.
+1. Split the data 60/20/20 into train, validation, and test sets, keeping the churn rate equal.
+2. Build 5 cross-validation folds. Preprocessing and SMOTE are fitted only on each fold's training part.
+3. Compare the models, then tune XGBoost with 50 Optuna trials to maximise ROC-AUC.
+4. Calibrate probabilities on out-of-fold predictions. SMOTE inflates raw probabilities, and calibration corrects that (test Brier score 0.147 before, 0.138 after; lower is better).
+5. Choose the cutoff on the validation set, then evaluate once on the test set.
 
-**Pipeline** (`ml/train.py`):
-1. Clean: fix `TotalCharges` dtype, drop `customerID`, map `Churn` to binary.
-2. Engineer: tenure buckets, `num_services` (count of active add-on services).
-3. Encode: one-hot encoding, with the resulting column list persisted
-   (`models/churn_model_features.pkl`) so inference-time single-row frames
-   are aligned to the exact training schema, including graceful handling of
-   categories the model never saw.
-4. Stratified 80/20 train/test split.
-5. **SMOTE** applied to the training fold only (never to validation or test
-   data) to correct the ~3:1 class imbalance.
-6. **Optuna** hyperparameter search — 25 trials, 5-fold stratified CV,
-   optimizing **recall** (missing a churner is costlier than a false alarm
-   in a retention setting), with SMOTE applied inside each CV fold.
-7. Final XGBoost model refit on the full SMOTE-resampled training split
-   with the best-found hyperparameters.
+**Risk levels:** Low is below the cutoff, Medium is from the cutoff to 50%, and High is 50% or more. Medium and High customers are flagged as likely to leave.
 
-**Results on the held-out test set** (from the actual training run):
+## Setup
 
-```
-              precision    recall  f1-score   support
-
-    No Churn       0.86      0.82      0.84      1035
-       Churn       0.57      0.64      0.60       374
-
-    accuracy                           0.78      1409
-   macro avg       0.72      0.73      0.72      1409
-weighted avg       0.78      0.78      0.78      1409
-
-ROC-AUC: 0.8397
-```
-
-Best CV recall during the Optuna search: **0.6682**. The model is tuned to
-catch churners (recall-optimized) at some cost to precision on the churn
-class, which is the right trade-off for a retention use case — a missed
-churner is a lost customer, a false positive is just an unnecessary offer.
-
-**Explainability**: every prediction is accompanied by the top 5 SHAP
-feature contributions (`ml/explain.py`, `shap.TreeExplainer`), so a
-retention analyst sees *why* a customer is flagged, not just a number.
-
-## Engineering components
-
-- **FastAPI** backend (`api/`) — Pydantic-validated `/predict`,
-  `/predictions/history`, `/health`; auto-generated OpenAPI docs at `/docs`;
-  malformed requests return `400` with a readable message instead of a
-  stack trace.
-- **SQLAlchemy** persistence — `prediction_logs` table, SQLite by default,
-  swaps to Postgres by changing `DATABASE_URL` only (no code changes).
-- **Streamlit** frontend (`frontend/`) — customer form, SHAP bar chart,
-  prediction history table, graceful error handling if the API is down.
-- **pytest** suite (`tests/`) — 24 tests covering preprocessing edge cases
-  (missing values, unseen categories), inference/SHAP, and the API's happy
-  path plus 400 handling for missing/invalid/malformed input, and the web page
-  running without the API.
-- **Docker** — a single image runs either the API or the Streamlit app
-  (selected via the `command:` in `docker-compose.yml`); `docker compose up`
-  runs both, frontend waiting on the API's health check.
-- **GitHub Actions CI** (`.github/workflows/ci.yml`) — installs
-  dependencies, runs pytest, and builds the Docker image on every push/PR
-  to `main`.
-
-## Tech stack
-
-| Layer          | Tech |
-|----------------|------|
-| ML              | XGBoost, SHAP, Optuna, imbalanced-learn (SMOTE), scikit-learn |
-| API             | FastAPI, Pydantic v2, Uvicorn |
-| Persistence     | SQLAlchemy, SQLite (dev) / PostgreSQL (prod) |
-| Frontend        | Streamlit |
-| Testing         | pytest, httpx |
-| Infra           | Docker, docker-compose, GitHub Actions |
-
-## Deploying on Streamlit Community Cloud
-
-The web page runs the model itself when `API_URL` is not set, so it deploys
-on its own, without Docker or a separate API server.
-
-1. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub and
-   click **Create app**.
-2. Choose this repository, branch `main`, and main file path `frontend/app.py`.
-3. Under **Advanced settings**, choose **Python 3.12**. The pinned NumPy and
-   pandas versions do not install on 3.13 or newer.
-4. Click **Deploy**.
-
-Predictions are logged to a SQLite file on the app's own disk, so expect the
-history to be lost when the app restarts or is redeployed. The history table is
-shared by everyone who can open the app. To keep it, add a Postgres address
-in the app's **Secrets**:
-
-```toml
-DATABASE_URL = "postgresql://user:pass@host:5432/churn"
-```
-
-## Running locally
-
-### Option A: Docker Compose
-
-```bash
-docker compose up --build
-```
-
-- API: http://localhost:8000 (docs at `/docs`)
-- Frontend: http://localhost:8501
-
-```bash
-docker compose down
-```
-
-> **Note**: the Dockerfile/docker-compose setup was written and YAML/syntax-validated,
-> but not build-verified in this environment (Docker Desktop's engine would not
-> start locally). Equivalent functionality — the API and Streamlit frontend
-> running together, form submission through to prediction, SHAP chart, and
-> history — was verified manually in a venv and in-browser (see Option B).
-> Run `docker compose up --build` yourself to confirm the containerized path.
-
-### Option B: manual (venv)
+Requires Python 3.12. The trained model is included, so you can skip training.
 
 ```bash
 python -m venv .venv
-source .venv/Scripts/activate   # Windows Git Bash; use .venv/bin/activate on macOS/Linux
+.venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-
-# 1. Train the model (skip if models/*.pkl are already present)
-python -m ml.train
-
-# 2. Start the web page
-streamlit run frontend/app.py
 ```
 
-The web page works without the API. To run the two separately, start the API
-with `uvicorn api.main:app --reload`, then start the web page in a second
-terminal with the `API_URL` env var set to `http://localhost:8000`.
+| Task | Command |
+|---|---|
+| Open the web page (http://localhost:8501) | `streamlit run frontend/app.py` |
+| Start the API (http://localhost:8000/docs) | `uvicorn api.main:app --reload` |
+| Run the tests | `pytest` |
+| Retrain the model | `python -m ml.train` |
 
-By default predictions are saved to a local SQLite file; set `DATABASE_URL` to
-a Postgres DSN (`postgresql://user:pass@host:5432/churn`) to use Postgres
-instead.
+Predictions are saved to `churn_predictions.db` in the project folder. Set the `DATABASE_URL` environment variable to use another SQLite file, for example `sqlite:///D:/data/churn.db`.
 
-### Running the tests
+## API examples
+
+`POST /predict`
 
 ```bash
-pytest tests/ -v
+curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d '{
+  "gender": "Female", "SeniorCitizen": 0, "Partner": "No", "Dependents": "No",
+  "tenure": 2, "PhoneService": "Yes", "MultipleLines": "No",
+  "InternetService": "Fiber optic", "OnlineSecurity": "No", "OnlineBackup": "No",
+  "DeviceProtection": "No", "TechSupport": "No", "StreamingTV": "No",
+  "StreamingMovies": "No", "Contract": "Month-to-month", "PaperlessBilling": "Yes",
+  "PaymentMethod": "Electronic check", "MonthlyCharges": 85.0, "TotalCharges": 170.0
+}'
 ```
 
-## Repository layout
+Response (4 more reasons omitted here):
 
+```json
+{
+  "id": 1,
+  "churn_probability": 0.6942021081567675,
+  "risk_level": "High",
+  "will_churn": true,
+  "reasons": [
+    {
+      "feature": "Contract",
+      "description": "Month-to-month contract",
+      "effect": "raises",
+      "impact": 0.5021,
+      "text": "Month-to-month contract raises the churn risk."
+    }
+  ]
+}
 ```
-churn-prediction-system/
-├── api/            # FastAPI app: main.py, schemas.py, database.py, models.py
-├── ml/             # preprocess.py, train.py, predict.py, explain.py
-├── frontend/        # Streamlit app
-├── tests/           # pytest suite
-├── data/             # telco_churn.csv
-├── models/           # churn_model.pkl, churn_model_features.pkl
-├── .github/workflows/ci.yml
-├── Dockerfile
-├── docker-compose.yml
-└── requirements.txt
+
+Contradictory input returns status 422:
+
+```json
+{
+  "detail": "Invalid request",
+  "errors": ["MultipleLines must be 'No phone service' when PhoneService is 'No'"]
+}
 ```
+
+| Endpoint | Returns |
+|---|---|
+| `GET /predictions/history?limit=20` | Past predictions, newest first (limit 1 to 500) |
+| `GET /health` | 200 when the model and database work, otherwise 503 |
+
+## Deploy on Streamlit Community Cloud
+
+> **Do not enter real customer data.** On the free hosting, the history is temporary and shared: every visitor can see it, and it is erased when the app restarts.
+
+1. Push this project to GitHub, including `models/churn_model.joblib`.
+2. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub and select **Create app**.
+3. Choose to deploy from GitHub, then select the repository and branch.
+4. Set **Main file path** to `frontend/app.py`.
+5. Open **Advanced settings** and choose **Python 3.12**. The saved model needs the pinned package versions.
+6. Select **Deploy**. The first build takes a few minutes. No secrets are needed.
+7. Make one prediction and check that the reasons and history appear.
+
+The API is not deployed by these steps, and the page does not need it.
+
+## Limitations
+
+- **No access control.** The API and page have no login. Do not expose the API publicly as it is.
+- **One historical dataset.** The data covers one telecom company at one point in time. Check performance on your own customers before relying on it.
+- **Reasons are not causes.** SHAP shows what moved the model's prediction, not what would change a customer's mind.
+- **Personal attributes are used.** Gender and senior citizen status are model inputs. Review fairness and legal requirements before real use.
+- **No monitoring.** Nothing detects falling accuracy, and retraining is manual.
+- **CSV scoring** covers up to 10,000 customers, does not include reasons, and is not saved to the history.

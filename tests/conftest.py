@@ -1,38 +1,25 @@
-"""Shared pytest fixtures: an isolated SQLite database for API tests."""
+"""Shared fixtures. Each test process uses its own temporary SQLite database."""
 
 from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
-_TEST_DB_PATH = os.path.join(tempfile.gettempdir(), "churn_test_predictions.db")
-os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH}"
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _cleanup_test_db() -> Iterator[None]:
-    """Remove the temp test database file once the whole test session finishes."""
-    yield
-    from api.database import engine
-
-    engine.dispose()
-    if os.path.exists(_TEST_DB_PATH):
-        try:
-            os.remove(_TEST_DB_PATH)
-        except PermissionError:
-            pass
+# Set before any test imports api.database, which reads the variable on import.
+_TEMP_DIR = tempfile.TemporaryDirectory(prefix="churn_tests_", ignore_cleanup_errors=True)
+os.environ["DATABASE_URL"] = f"sqlite:///{(Path(_TEMP_DIR.name) / 'test.db').as_posix()}"
 
 
 @pytest.fixture
-def sample_customer() -> dict:
-    """A realistic high-churn-risk customer payload matching CustomerInput."""
+def customer() -> dict:
+    """A new, month-to-month fiber customer: a typical high-risk profile."""
     return {
         "gender": "Female",
         "SeniorCitizen": 0,
-        "Partner": "Yes",
+        "Partner": "No",
         "Dependents": "No",
         "tenure": 2,
         "PhoneService": "Yes",
@@ -49,4 +36,20 @@ def sample_customer() -> dict:
         "PaymentMethod": "Electronic check",
         "MonthlyCharges": 85.0,
         "TotalCharges": 170.0,
+    }
+
+
+@pytest.fixture
+def loyal_customer(customer: dict) -> dict:
+    """A long-standing, two-year-contract customer: a typical low-risk profile."""
+    return customer | {
+        "Partner": "Yes",
+        "tenure": 70,
+        "InternetService": "DSL",
+        "OnlineSecurity": "Yes",
+        "TechSupport": "Yes",
+        "Contract": "Two year",
+        "PaymentMethod": "Credit card (automatic)",
+        "MonthlyCharges": 60.0,
+        "TotalCharges": 4200.0,
     }
