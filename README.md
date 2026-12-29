@@ -2,6 +2,8 @@
 
 Predicts whether a telecom customer will leave, shows the risk level, and explains the top 5 reasons in plain language. It includes a trained XGBoost model, a REST API, and a Streamlit page with CSV scoring.
 
+**[Open the live app](https://yashbedekar07-churn-prediction-system-frontendapp-cb4pmu.streamlit.app/)** (demo only: do not enter real customer data)
+
 ## Results
 
 Measured once on a test set of 1,409 customers that was not used for training, tuning, or choosing the cutoff. Full numbers are in [models/metrics.json](models/metrics.json).
