@@ -4,6 +4,16 @@ Predicts whether a telecom customer will leave, shows the risk level, and explai
 
 **[Open the live app](https://yashbedekar07-churn-prediction-system-frontendapp-cb4pmu.streamlit.app/)** (demo only: do not enter real customer data)
 
+## Screenshots
+
+**One customer:** enter the details to get the churn probability, the risk level, and the top 5 reasons.
+
+![Form for one customer with a 69.8% churn probability, a High risk label, and a bar chart of the top 5 reasons](docs/screenshots/single-customer.png)
+
+**Many customers:** upload a CSV to score everyone at once, highest risk first. This example uses 200 rows from the included dataset.
+
+![CSV upload with 200 customers scored: 46 high, 39 medium, and 115 low risk, above a table sorted by churn probability](docs/screenshots/csv-scoring.png)
+
 ## Results
 
 Measured once on a test set of 1,409 customers that was not used for training, tuning, or choosing the cutoff. Full numbers are in [models/metrics.json](models/metrics.json).
