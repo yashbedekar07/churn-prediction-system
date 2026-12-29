@@ -17,6 +17,8 @@ joblib==1.4.2
 
 # --- Frontend ---
 streamlit==1.41.1
+# Streamlit needs pyarrow for charts and tables; newer releases require NumPy 2.
+pyarrow==18.1.0
 requests==2.32.3
 plotly==5.24.1
 
