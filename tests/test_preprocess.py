@@ -1,92 +1,109 @@
-"""Unit tests for ml/preprocess.py."""
+"""Tests for ml/preprocess.py."""
 
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
-from ml.preprocess import clean_data, encode_features, engineer_features
-
-
-def test_clean_data_converts_total_charges_and_fills_blanks() -> None:
-    df = pd.DataFrame({"TotalCharges": ["29.85", " ", "108.15"], "Churn": ["No", "Yes", "No"]})
-    result = clean_data(df)
-    assert result["TotalCharges"].tolist() == [29.85, 0.0, 108.15]
-
-
-def test_clean_data_drops_customer_id() -> None:
-    df = pd.DataFrame({"customerID": ["1234-ABCD"], "tenure": [5]})
-    result = clean_data(df)
-    assert "customerID" not in result.columns
+from ml.preprocess import (
+    MODEL_FEATURES,
+    build_transformer,
+    clean_data,
+    encode_target,
+    engineer_features,
+    prepare_features,
+)
 
 
-def test_clean_data_maps_churn_to_binary() -> None:
-    df = pd.DataFrame({"Churn": ["Yes", "No", "Yes"]})
-    result = clean_data(df)
-    assert result["Churn"].tolist() == [1, 0, 1]
-    assert result["Churn"].dtype.kind in "iu"
+def frame(*records: dict) -> pd.DataFrame:
+    return pd.DataFrame(list(records))
 
 
-def test_clean_data_handles_single_row_without_target_or_id() -> None:
-    """Inference-time rows have no customerID or Churn column."""
-    df = pd.DataFrame({"tenure": [12], "MonthlyCharges": [70.0], "TotalCharges": [840.0]})
-    result = clean_data(df)
-    assert "Churn" not in result.columns
-    assert result["tenure"].iloc[0] == 12
+def test_total_charges_blank_becomes_zero_and_strings_become_numbers(customer: dict) -> None:
+    df = frame(customer | {"TotalCharges": " "}, customer | {"TotalCharges": "170.5"})
+    assert clean_data(df)["TotalCharges"].tolist() == [0.0, 170.5]
 
 
-def test_engineer_features_tenure_bucket_boundaries() -> None:
-    df = pd.DataFrame({"tenure": [0, 12, 13, 70]})
-    result = engineer_features(df)
-    assert result["tenure_bucket"].tolist() == ["0-12", "0-12", "13-24", "61+"]
+def test_customer_id_is_dropped(customer: dict) -> None:
+    assert "customerID" not in clean_data(frame(customer | {"customerID": "A-1"})).columns
 
 
-def test_engineer_features_num_services_counts_only_yes() -> None:
-    df = pd.DataFrame(
-        {
-            "PhoneService": ["Yes"],
-            "MultipleLines": ["No phone service"],
-            "OnlineSecurity": ["Yes"],
-            "OnlineBackup": ["No"],
-            "DeviceProtection": ["No internet service"],
-            "TechSupport": ["Yes"],
-            "StreamingTV": ["No"],
-            "StreamingMovies": ["No"],
-        }
+def test_redundant_no_service_categories_are_merged(customer: dict) -> None:
+    result = clean_data(
+        frame(customer | {"MultipleLines": "No phone service", "TechSupport": "No internet service"})
     )
-    result = engineer_features(df)
-    assert result["num_services"].iloc[0] == 3
+    assert result.loc[0, "MultipleLines"] == "No"
+    assert result.loc[0, "TechSupport"] == "No"
 
 
-def test_engineer_features_missing_service_columns_does_not_crash() -> None:
-    df = pd.DataFrame({"tenure": [10]})
-    result = engineer_features(df)
-    assert "num_services" not in result.columns
-    assert "tenure_bucket" in result.columns
+def test_missing_column_is_named_in_error(customer: dict) -> None:
+    del customer["Contract"]
+    with pytest.raises(ValueError, match="Contract"):
+        clean_data(frame(customer))
 
 
-def test_encode_features_reference_alignment_adds_missing_and_drops_extra() -> None:
-    df = pd.DataFrame({"Contract": ["Month-to-month"], "gender": ["Female"]})
-    reference_columns = ["Contract_Month-to-month", "Contract_Two year", "gender_Male"]
-    result = encode_features(df, reference_columns=reference_columns)
-
-    assert list(result.columns) == reference_columns
-    assert result["Contract_Month-to-month"].iloc[0] == 1
-    assert result["Contract_Two year"].iloc[0] == 0
-    assert result["gender_Male"].iloc[0] == 0
+def test_input_frame_is_not_modified(customer: dict) -> None:
+    df = frame(customer)
+    before = df.copy()
+    prepare_features(df)
+    pd.testing.assert_frame_equal(df, before)
 
 
-def test_encode_features_unseen_category_does_not_crash() -> None:
-    """A category value never seen at training time should not raise or leak a stray column."""
-    df = pd.DataFrame({"Contract": ["Some New Plan"]})
-    reference_columns = ["Contract_Month-to-month", "Contract_Two year"]
-    result = encode_features(df, reference_columns=reference_columns)
-
-    assert list(result.columns) == reference_columns
-    assert result.iloc[0].tolist() == [0, 0]
+@pytest.mark.parametrize("dtype", ["object", "string", "string[pyarrow]", "category"])
+def test_target_encoding_works_for_every_string_dtype(dtype: str) -> None:
+    """pandas 2 reads text as object; pandas 3 uses a dedicated string dtype."""
+    result = encode_target(pd.Series(["Yes", "No", "Yes"], dtype=dtype))
+    assert result.tolist() == [1, 0, 1]
+    assert result.dtype.kind == "i"
 
 
-def test_encode_features_without_reference_columns_returns_dummies() -> None:
-    df = pd.DataFrame({"Contract": ["Month-to-month", "Two year"]})
-    result = encode_features(df)
-    assert "Contract_Month-to-month" in result.columns
-    assert "Contract_Two year" in result.columns
+def test_target_encoding_with_pandas_3_string_inference() -> None:
+    with pd.option_context("future.infer_string", True):
+        assert encode_target(pd.Series(["Yes", "No"])).tolist() == [1, 0]
+
+
+def test_target_encoding_rejects_unknown_values() -> None:
+    with pytest.raises(ValueError, match="Churn"):
+        encode_target(pd.Series(["Yes", "Maybe"]))
+
+
+def test_tenure_group_boundaries(customer: dict) -> None:
+    tenures = [0, 12, 13, 24, 25, 48, 49, 60, 61]
+    result = engineer_features(clean_data(frame(*[customer | {"tenure": t} for t in tenures])))
+    assert result["tenure_group"].tolist() == [
+        "0-12", "0-12", "13-24", "13-24", "25-48", "25-48", "49-60", "49-60", "61+",
+    ]  # fmt: skip
+
+
+def test_number_of_services_counts_internet_phone_and_addons(customer: dict) -> None:
+    result = prepare_features(
+        frame(customer, customer | {"InternetService": "No"}, customer | {"TechSupport": "Yes"})
+    )
+    assert result["num_services"].tolist() == [2, 1, 3]
+
+
+def test_average_monthly_spend_handles_zero_tenure(customer: dict) -> None:
+    result = prepare_features(
+        frame(
+            customer | {"tenure": 10, "TotalCharges": 500.0},
+            customer | {"tenure": 0, "TotalCharges": " ", "MonthlyCharges": 40.0},
+        )
+    )
+    assert result["avg_monthly_spend"].tolist() == [50.0, 40.0]
+
+
+def test_single_and_batch_rows_get_identical_features(customer: dict, loyal_customer: dict) -> None:
+    transformer = build_transformer().fit(prepare_features(frame(customer, loyal_customer)))
+    batch = transformer.transform(prepare_features(frame(customer, loyal_customer)))
+    single = transformer.transform(prepare_features(frame(loyal_customer)))
+    assert batch.iloc[1].tolist() == single.iloc[0].tolist()
+
+
+def test_unseen_category_is_encoded_as_all_zeros(customer: dict) -> None:
+    transformer = build_transformer().fit(prepare_features(frame(customer)))
+    encoded = transformer.transform(prepare_features(frame(customer | {"Contract": "Ten year"})))
+    assert encoded.filter(like="Contract_").to_numpy().sum() == 0
+
+
+def test_output_columns_are_fixed(customer: dict) -> None:
+    assert prepare_features(frame(customer)).columns.tolist() == MODEL_FEATURES
