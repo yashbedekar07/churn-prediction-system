@@ -42,7 +42,8 @@ behind the prediction.
                     └───────────────────────┘
 ```
 
-- **frontend/** — Streamlit form that posts to the API and renders the
+- **frontend/** — Streamlit form that runs the model directly, or posts to the
+  API when `API_URL` is set (the setup drawn above), and renders the
   probability, risk level, a SHAP driver bar chart, and prediction history.
 - **api/** — FastAPI service: request validation, inference, SHAP
   explanation, and prediction logging.
@@ -107,9 +108,10 @@ retention analyst sees *why* a customer is flagged, not just a number.
   swaps to Postgres by changing `DATABASE_URL` only (no code changes).
 - **Streamlit** frontend (`frontend/`) — customer form, SHAP bar chart,
   prediction history table, graceful error handling if the API is down.
-- **pytest** suite (`tests/`) — 22 tests covering preprocessing edge cases
+- **pytest** suite (`tests/`) — 24 tests covering preprocessing edge cases
   (missing values, unseen categories), inference/SHAP, and the API's happy
-  path plus 400 handling for missing/invalid/malformed input.
+  path plus 400 handling for missing/invalid/malformed input, and the web page
+  running without the API.
 - **Docker** — a single image runs either the API or the Streamlit app
   (selected via the `command:` in `docker-compose.yml`); `docker compose up`
   runs both, frontend waiting on the API's health check.
@@ -128,9 +130,30 @@ retention analyst sees *why* a customer is flagged, not just a number.
 | Testing         | pytest, httpx |
 | Infra           | Docker, docker-compose, GitHub Actions |
 
+## Deploying on Streamlit Community Cloud
+
+The web page runs the model itself when `API_URL` is not set, so it deploys
+on its own, without Docker or a separate API server.
+
+1. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub and
+   click **Create app**.
+2. Choose this repository, branch `main`, and main file path `frontend/app.py`.
+3. Under **Advanced settings**, choose **Python 3.12**. The pinned NumPy and
+   pandas versions do not install on 3.13 or newer.
+4. Click **Deploy**.
+
+Predictions are logged to a SQLite file on the app's own disk, so expect the
+history to be lost when the app restarts or is redeployed. The history table is
+shared by everyone who can open the app. To keep it, add a Postgres address
+in the app's **Secrets**:
+
+```toml
+DATABASE_URL = "postgresql://user:pass@host:5432/churn"
+```
+
 ## Running locally
 
-### Option A: Docker Compose (recommended)
+### Option A: Docker Compose
 
 ```bash
 docker compose up --build
@@ -160,17 +183,17 @@ pip install -r requirements.txt
 # 1. Train the model (skip if models/*.pkl are already present)
 python -m ml.train
 
-# 2. Start the API
-uvicorn api.main:app --reload
-
-# 3. In a second terminal, start the frontend
+# 2. Start the web page
 streamlit run frontend/app.py
 ```
 
-By default the frontend calls `http://localhost:8000`; override with the
-`API_URL` env var if the API runs elsewhere. By default the API uses a
-local SQLite file; set `DATABASE_URL` to a Postgres DSN
-(`postgresql://user:pass@host:5432/churn`) to use Postgres instead.
+The web page works without the API. To run the two separately, start the API
+with `uvicorn api.main:app --reload`, then start the web page in a second
+terminal with the `API_URL` env var set to `http://localhost:8000`.
+
+By default predictions are saved to a local SQLite file; set `DATABASE_URL` to
+a Postgres DSN (`postgresql://user:pass@host:5432/churn`) to use Postgres
+instead.
 
 ### Running the tests
 
